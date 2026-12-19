@@ -1,0 +1,77 @@
+key,ru,en
+action.open,Открыть,Open
+action.save,Сохранить,Save
+action.save_as,Сохранить как,Save as
+action.new_document,Новый документ,New document
+action.info,Информация,Info
+action.settings,Настройки,Settings
+action.cancel,Отмена,Cancel
+action.table_view,Таблица,Table
+action.text_view,Текст,Text
+action.add_row,Добавить строку,Add row
+action.add_column,Добавить столбец,Add column
+action.delimiter,Разделитель,Delimiter
+action.search,Поиск,Search
+search.hint,Найти...,Find...
+tip.open,Открыть CSV-файл,Open a CSV file
+tip.save,Сохранить текущий файл,Save the current file
+tip.save_as,Сохранить копию в другом месте,Save a copy to another location
+tip.new_document,Создать новый документ CSV,Create a new CSV document
+tip.info,Показать информацию о документе,Show document information
+tip.disabled_no_document,Сначала создайте или откройте документ,Create or open a document first
+tip.discard,Удалить несохраненные изменения,Discard unsaved changes
+tip.cancel,Вернуться к редактированию,Return to editing
+tip.view,Переключить табличный и текстовый вид,Switch between table and text views
+tip.add_row,Добавить пустую строку в конец таблицы,Add an empty row to the end of the table
+tip.add_column,Добавить столбец справа,Add a column to the right
+table.header_hint,Заголовок CSV,CSV header
+tip.delimiter,Выбрать символ разделителя,Choose the field separator
+tip.delimiter_option,Применить этот разделитель,Use this separator
+tip.settings,Язык и цветовая тема,Language and color theme
+status.loaded,Загружено строк,Rows loaded
+status.read_error,Ошибка чтения,Read error
+status.saved,Файл сохранен,File saved
+status.new_document,Новый документ создан,New document created
+status.save_error,Ошибка сохранения,Save error
+status.invalid_csv,Не удалось разобрать CSV,Could not parse CSV
+status.text_error,Ошибка создания текста,Could not create text
+status.text_parsed,Текст преобразован в таблицу,Text parsed into a table
+settings.title,Настройки,Settings
+settings.appearance,Внешний вид,Appearance
+settings.subtitle,Настройте язык и цветовую систему приложения,Personalize the language and color palette
+settings.language,Язык интерфейса,Interface language
+settings.language_hint,Язык применяется сразу ко всему интерфейсу,Changes apply immediately across the interface
+settings.theme,Цветовая тема,Color theme
+settings.theme_hint,Выберите палитру для рабочего пространства,Choose a palette for your workspace
+language.ru,Русский,Russian
+language.en,Английский,English
+theme.light,Светлая,Light
+theme.dark,Черная,Black
+theme.blue,Синяя,Blue
+theme.pink,Розовая,Pink
+text.hint,CSV-текст — изменения применяются при возврате к таблице или сохранении.,CSV text — changes are applied when returning to the table or saving.
+welcome.title,CSV Space,CSV Space
+welcome.drop,Перетащите CSV-файл сюда,Drop a CSV file here
+welcome.open,или нажмите «Открыть»,or choose Open
+document.untitled,Новый документ,Untitled document
+document.column_1,Колонка 1,Column 1
+document.column_2,Колонка 2,Column 2
+document.column_3,Колонка 3,Column 3
+info.title,Информация о файле,File information
+info.created,Создан,Created
+info.modified,Изменен,Modified
+info.size,Размер,Size
+info.unsaved,Не сохранено,Unsaved for
+info.saved,Нет несохраненных изменений,No unsaved changes
+info.not_available,Не сохранен на диск,Not saved to disk
+info.in_memory,в памяти,in memory
+unsaved.title,Несохраненные изменения,Unsaved changes
+unsaved.confirm,Изменения будут потеряны. Продолжить?,Changes will be lost. Continue?
+unsaved.discard,Не сохранять и продолжить,Discard and continue
+time.days,дн.,d
+time.hours,ч,h
+time.minutes,мин,m
+delimiter.comma,Запятая,Comma
+delimiter.semicolon,Точка с запятой,Semicolon
+delimiter.tab,Табуляция (\t),Tab
+delimiter.pipe,Вертикальная черта,Vertical bar
