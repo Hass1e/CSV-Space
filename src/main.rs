@@ -125,6 +125,7 @@ struct CsvSpaceApp {
     middle_pan_active: bool,
     language: String,
     theme: Theme,
+    window_title: Option<String>,
 }
 
 impl Default for CsvSpaceApp {
@@ -149,6 +150,7 @@ impl Default for CsvSpaceApp {
             middle_pan_active: false,
             language: "ru".into(),
             theme: Theme::Light,
+            window_title: None,
         }
     }
 }
@@ -408,6 +410,7 @@ impl CsvSpaceApp {
         let english = self.tr("language.en");
         let theme_labels = Theme::ALL.map(|theme| self.tr(theme.key()));
         let subtitle = self.tr("settings.subtitle");
+        let version = self.tr("settings.version");
         let language_hint = self.tr("settings.language_hint");
         let theme_hint = self.tr("settings.theme_hint");
         egui::Window::new(title)
@@ -422,6 +425,7 @@ impl CsvSpaceApp {
             .show(ctx, |ui| {
                 ui.heading(appearance_title);
                 ui.label(subtitle);
+                ui.weak(version);
                 ui.add_space(24.0);
 
                 ui.group(|ui| {
@@ -714,7 +718,10 @@ impl eframe::App for CsvSpaceApp {
         } else {
             format!("{filename} — CSV Space")
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        if self.window_title.as_deref() != Some(title.as_str()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = Some(title);
+        }
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(8.0);

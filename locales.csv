@@ -39,6 +39,7 @@ status.text_parsed,Текст преобразован в таблицу,Text pa
 settings.title,Настройки,Settings
 settings.appearance,Внешний вид,Appearance
 settings.subtitle,Настройте язык и цветовую систему приложения,Personalize the language and color palette
+settings.version,Версия Alpha 0.3,Version Alpha 0.3
 settings.language,Язык интерфейса,Interface language
 settings.language_hint,Язык применяется сразу ко всему интерфейсу,Changes apply immediately across the interface
 settings.theme,Цветовая тема,Color theme
