@@ -8,6 +8,8 @@
     <string>com.csvspace.app</string>
     <key>CFBundleName</key>
     <string>CSV Space</string>
+    <key>CFBundleIconFile</key>
+    <string>CSVSpace.icns</string>
     <key>CFBundleVersion</key>
     <string>0.5.0</string>
     <key>CFBundleShortVersionString</key>
