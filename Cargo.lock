@@ -765,11 +765,12 @@ dependencies = [
 
 [[package]]
 name = "csv_space"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "csv",
  "eframe",
  "egui_extras",
+ "image",
  "rfd",
 ]
 

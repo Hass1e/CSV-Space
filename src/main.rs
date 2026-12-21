@@ -1,21 +1,27 @@
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-enum PendingAction {
-    NewDocument,
-    LoadFile(PathBuf),
-}
-
-fn main() -> eframe::Result {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let icon_image = image::load_from_memory_with_format(
+        include_bytes!("../Resourse/SCV_space.ico"),
+        image::ImageFormat::Ico,
+    )?
+    .to_rgba8();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 740.0])
             .with_min_inner_size([760.0, 500.0])
-            .with_title("CSV Space"),
+            .with_title("CSV Space")
+            .with_icon(egui::IconData {
+                width: icon_image.width(),
+                height: icon_image.height(),
+                rgba: icon_image.into_raw(),
+            }),
         ..Default::default()
     };
 
@@ -23,17 +29,50 @@ fn main() -> eframe::Result {
         "CSV Space",
         options,
         Box::new(|_cc| Ok(Box::new(CsvSpaceApp::default()))),
-    )
+    )?;
+    Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TableData {
     headers: Vec<String>,
     columns: Vec<Vec<String>>,
     row_count: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Default)]
+struct DocumentTab {
+    data: TableData,
+    current_file: Option<PathBuf>,
+    search_query: String,
+    delimiter: u8,
+    text_mode: bool,
+    text_buffer: String,
+    dirty: bool,
+    dirty_since: Option<SystemTime>,
+    document_created_at: Option<SystemTime>,
+    table_scroll_x: f32,
+    table_scroll_y: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SavedSettings {
+    language: String,
+    theme: Theme,
+    recent_files: Vec<PathBuf>,
+}
+
+impl Default for SavedSettings {
+    fn default() -> Self {
+        Self {
+            language: "ru".to_owned(),
+            theme: Theme::Light,
+            recent_files: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Theme {
     Light,
     Dark,
@@ -54,6 +93,12 @@ enum ToolbarIcon {
     Delimiter,
     Info,
     Settings,
+}
+
+enum CloseDecision {
+    Save,
+    Discard,
+    Cancel,
 }
 
 impl Theme {
@@ -103,11 +148,32 @@ impl Theme {
             Self::Pink => egui::Color32::from_rgb(224, 90, 150),
         }
     }
+
+    fn config_value(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::Blue => "blue",
+            Self::Pink => "pink",
+        }
+    }
+
+    fn from_config_value(value: &str) -> Option<Self> {
+        match value {
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            "blue" => Some(Self::Blue),
+            "pink" => Some(Self::Pink),
+            _ => None,
+        }
+    }
 }
 
 struct CsvSpaceApp {
     data: TableData,
     current_file: Option<PathBuf>,
+    tabs: Vec<DocumentTab>,
+    active_tab: usize,
     search_query: String,
     status_msg: String,
     delimiter: u8,
@@ -115,8 +181,9 @@ struct CsvSpaceApp {
     text_buffer: String,
     settings_open: bool,
     info_open: bool,
-    discard_confirmation_open: bool,
-    pending_action: Option<PendingAction>,
+    close_confirmation_open: bool,
+    pending_close_tab: Option<usize>,
+    recent_files: Vec<PathBuf>,
     dirty: bool,
     dirty_since: Option<SystemTime>,
     document_created_at: Option<SystemTime>,
@@ -126,13 +193,151 @@ struct CsvSpaceApp {
     language: String,
     theme: Theme,
     window_title: Option<String>,
+    japanese_font_attempted: bool,
+}
+
+fn empty_tab() -> DocumentTab {
+    DocumentTab {
+        delimiter: b',',
+        ..DocumentTab::default()
+    }
+}
+
+fn settings_file_path() -> Result<PathBuf, String> {
+    let config_dir = if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .ok_or_else(|| "APPDATA is not set".to_owned())?
+            .join("CSV Space")
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME is not set".to_owned())?
+            .join("Library")
+            .join("Application Support")
+            .join("CSV Space")
+    } else if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
+        PathBuf::from(config_home).join("csv-space")
+    } else {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME and XDG_CONFIG_HOME are not set".to_owned())?
+            .join(".config")
+            .join("csv-space")
+    };
+    Ok(config_dir.join("settings.ini"))
+}
+
+fn read_saved_settings() -> Result<Option<SavedSettings>, String> {
+    let path = settings_file_path()?;
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    parse_settings(&contents).map(Some)
+}
+
+fn write_saved_settings(settings: &SavedSettings) -> Result<(), String> {
+    let path = settings_file_path()?;
+    write_settings_to_path(&path, settings).map_err(|error| error.to_string())
+}
+
+fn write_settings_to_path(path: &Path, settings: &SavedSettings) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "settings path has no parent")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    std::fs::write(path, serialize_settings(settings))
+}
+
+fn parse_settings(contents: &str) -> Result<SavedSettings, String> {
+    let mut settings = SavedSettings::default();
+    let mut recent_files = Vec::new();
+    for (line_number, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || line.starts_with('[')
+        {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("invalid settings entry on line {}", line_number + 1))?;
+        let value = decode_ini_value(value);
+        match key.trim() {
+            "language" => {
+                if !["ru", "en", "fr", "es", "de", "ja"].contains(&value.as_str()) {
+                    return Err(format!("invalid language in settings: {value}"));
+                }
+                settings.language = value;
+            }
+            "theme" => {
+                settings.theme = Theme::from_config_value(&value)
+                    .ok_or_else(|| format!("invalid theme in settings: {value}"))?;
+            }
+            key if key.starts_with("recent_") => {
+                let index = key[7..]
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid recent file index: {key}"))?;
+                recent_files.push((index, PathBuf::from(value)));
+            }
+            _ => {}
+        }
+    }
+    recent_files.sort_by_key(|(index, _)| *index);
+    settings.recent_files = recent_files
+        .into_iter()
+        .map(|(_, path)| path)
+        .take(10)
+        .collect();
+    Ok(settings)
+}
+
+fn serialize_settings(settings: &SavedSettings) -> String {
+    let mut contents = format!(
+        "[settings]\nlanguage={}\ntheme={}\n",
+        encode_ini_value(&settings.language),
+        settings.theme.config_value()
+    );
+    for (index, path) in settings.recent_files.iter().take(10).enumerate() {
+        contents.push_str(&format!(
+            "recent_{index}={}\n",
+            encode_ini_value(&path.to_string_lossy())
+        ));
+    }
+    contents
+}
+
+fn encode_ini_value(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+fn decode_ini_value(value: &str) -> String {
+    value
+        .replace("%0A", "\n")
+        .replace("%0D", "\r")
+        .replace("%25", "%")
+}
+
+fn update_recent_files(recent_files: &mut Vec<PathBuf>, path: PathBuf) {
+    recent_files.retain(|recent| recent != &path);
+    recent_files.insert(0, path);
+    recent_files.truncate(10);
 }
 
 impl Default for CsvSpaceApp {
     fn default() -> Self {
-        Self {
+        let mut app = Self {
             data: TableData::default(),
             current_file: None,
+            tabs: vec![empty_tab()],
+            active_tab: 0,
             search_query: String::new(),
             status_msg: String::new(),
             delimiter: b',',
@@ -140,8 +345,9 @@ impl Default for CsvSpaceApp {
             text_buffer: String::new(),
             settings_open: false,
             info_open: false,
-            discard_confirmation_open: false,
-            pending_action: None,
+            close_confirmation_open: false,
+            pending_close_tab: None,
+            recent_files: Vec::new(),
             dirty: false,
             dirty_since: None,
             document_created_at: None,
@@ -151,11 +357,161 @@ impl Default for CsvSpaceApp {
             language: "ru".into(),
             theme: Theme::Light,
             window_title: None,
+            japanese_font_attempted: false,
+        };
+        match read_saved_settings() {
+            Ok(Some(settings)) => {
+                app.language = settings.language;
+                app.theme = settings.theme;
+                app.recent_files = settings.recent_files;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                app.status_msg = format!("{}: {error}", app.tr("status.settings_load_error"));
+            }
         }
+        app
     }
 }
 
 impl CsvSpaceApp {
+    fn active_document(&self) -> DocumentTab {
+        DocumentTab {
+            data: self.data.clone(),
+            current_file: self.current_file.clone(),
+            search_query: self.search_query.clone(),
+            delimiter: self.delimiter,
+            text_mode: self.text_mode,
+            text_buffer: self.text_buffer.clone(),
+            dirty: self.dirty,
+            dirty_since: self.dirty_since,
+            document_created_at: self.document_created_at,
+            table_scroll_x: self.table_scroll_x,
+            table_scroll_y: self.table_scroll_y,
+        }
+    }
+
+    fn store_active_tab(&mut self) {
+        let document = self.active_document();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            *tab = document;
+        }
+    }
+
+    fn activate_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        self.store_active_tab();
+        self.active_tab = index;
+        self.restore_tab(self.tabs[index].clone());
+    }
+
+    fn restore_tab(&mut self, tab: DocumentTab) {
+        self.data = tab.data;
+        self.current_file = tab.current_file;
+        self.search_query = tab.search_query;
+        self.delimiter = tab.delimiter;
+        self.text_mode = tab.text_mode;
+        self.text_buffer = tab.text_buffer;
+        self.dirty = tab.dirty;
+        self.dirty_since = tab.dirty_since;
+        self.document_created_at = tab.document_created_at;
+        self.table_scroll_x = tab.table_scroll_x;
+        self.table_scroll_y = tab.table_scroll_y;
+        self.middle_pan_active = false;
+    }
+
+    fn create_tab(&mut self) {
+        self.tabs.push(empty_tab());
+        self.activate_tab(self.tabs.len() - 1);
+        self.new_document();
+    }
+
+    fn tab_is_dirty(&self, index: usize) -> bool {
+        if index == self.active_tab {
+            self.dirty
+        } else {
+            self.tabs.get(index).is_some_and(|tab| tab.dirty)
+        }
+    }
+
+    fn request_close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tab_is_dirty(index) {
+            self.pending_close_tab = Some(index);
+            self.close_confirmation_open = true;
+        } else {
+            self.close_tab(index);
+        }
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.store_active_tab();
+        let previous_active = self.active_tab;
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.tabs.push(empty_tab());
+            self.active_tab = 0;
+            self.restore_tab(self.tabs[0].clone());
+        } else {
+            self.active_tab = if index < previous_active {
+                previous_active - 1
+            } else {
+                previous_active.min(self.tabs.len() - 1)
+            };
+            self.restore_tab(self.tabs[self.active_tab].clone());
+        }
+        self.middle_pan_active = false;
+    }
+
+    fn save_and_close_tab(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() {
+            return false;
+        }
+        let previous_active = self.active_tab;
+        if index != self.active_tab {
+            self.activate_tab(index);
+        }
+        let saved = if let Some(path) = self.current_file.clone() {
+            self.save_csv(path)
+        } else {
+            self.save_as()
+        };
+        if !saved {
+            if previous_active != index {
+                self.activate_tab(previous_active);
+            }
+            return false;
+        }
+        if previous_active != index {
+            self.activate_tab(previous_active);
+        }
+        self.close_tab(index);
+        true
+    }
+
+    fn remember_recent_file(&mut self, path: PathBuf) {
+        update_recent_files(&mut self.recent_files, path);
+        self.persist_settings();
+    }
+
+    fn persist_settings(&mut self) {
+        let settings = SavedSettings {
+            language: self.language.clone(),
+            theme: self.theme,
+            recent_files: self.recent_files.clone(),
+        };
+        if let Err(error) = write_saved_settings(&settings) {
+            self.status_msg = format!("{}: {error}", self.tr("status.settings_save_error"));
+        }
+    }
+
     fn tr(&self, key: &'static str) -> &'static str {
         translations()
             .get(&(key, self.language.as_str()))
@@ -178,7 +534,7 @@ impl CsvSpaceApp {
                 self.delimiter = delimiter;
                 self.text_buffer.clear();
                 self.text_mode = false;
-                self.current_file = Some(path);
+                self.current_file = Some(path.clone());
                 self.dirty = false;
                 self.dirty_since = None;
                 self.table_scroll_x = 0.0;
@@ -189,6 +545,9 @@ impl CsvSpaceApp {
                     .as_deref()
                     .and_then(|path| std::fs::metadata(path).ok())
                     .and_then(|metadata| metadata.created().ok());
+                if let Some(path) = self.current_file.clone() {
+                    self.remember_recent_file(path);
+                }
             }
             Err(error) => {
                 self.status_msg = format!("{}: {error}", self.tr("status.read_error"));
@@ -224,13 +583,13 @@ impl CsvSpaceApp {
         self.mark_dirty();
     }
 
-    fn save_csv(&mut self, path: PathBuf) {
+    fn save_csv(&mut self, path: PathBuf) -> bool {
         if self.text_mode {
             match parse_csv(&self.text_buffer, self.delimiter) {
                 Ok(data) => self.data = data,
                 Err(error) => {
                     self.status_msg = format!("{}: {error}", self.tr("status.invalid_csv"));
-                    return;
+                    return false;
                 }
             }
         }
@@ -238,7 +597,7 @@ impl CsvSpaceApp {
         match write_csv_file(&path, &self.data, self.delimiter) {
             Ok(()) => {
                 self.status_msg = self.tr("status.saved").to_owned();
-                self.current_file = Some(path);
+                self.current_file = Some(path.clone());
                 self.dirty = false;
                 self.dirty_since = None;
                 self.document_created_at = self
@@ -247,19 +606,24 @@ impl CsvSpaceApp {
                     .and_then(|path| std::fs::metadata(path).ok())
                     .and_then(|metadata| metadata.created().ok())
                     .or(self.document_created_at);
+                self.remember_recent_file(path);
+                true
             }
             Err(error) => {
                 self.status_msg = format!("{}: {error}", self.tr("status.save_error"));
+                false
             }
         }
     }
 
-    fn save_as(&mut self) {
+    fn save_as(&mut self) -> bool {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("CSV", &["csv"])
             .save_file()
         {
-            self.save_csv(path);
+            self.save_csv(path)
+        } else {
+            false
         }
     }
 
@@ -284,21 +648,18 @@ impl CsvSpaceApp {
     }
 
     fn request_new_document(&mut self) {
-        if self.dirty {
-            self.pending_action = Some(PendingAction::NewDocument);
-            self.discard_confirmation_open = true;
+        if self.has_document() {
+            self.create_tab();
         } else {
             self.new_document();
         }
     }
 
     fn request_load_file(&mut self, path: PathBuf) {
-        if self.dirty {
-            self.pending_action = Some(PendingAction::LoadFile(path));
-            self.discard_confirmation_open = true;
-        } else {
-            self.load_csv(path);
+        if self.has_document() {
+            self.create_tab();
         }
+        self.load_csv(path);
     }
 
     fn mark_dirty(&mut self) {
@@ -310,54 +671,6 @@ impl CsvSpaceApp {
 
     fn has_document(&self) -> bool {
         self.current_file.is_some() || !self.data.headers.is_empty()
-    }
-
-    fn show_discard_confirmation(&mut self, ctx: &egui::Context) {
-        let title = self.tr("unsaved.title");
-        let message = self.tr("unsaved.confirm");
-        let discard_label = self.tr("unsaved.discard");
-        let cancel_label = self.tr("action.cancel");
-        let mut confirm = false;
-        let mut cancel = false;
-        let mut is_open = self.discard_confirmation_open;
-        egui::Window::new(title)
-            .open(&mut is_open)
-            .movable(true)
-            .constrain(true)
-            .collapsible(false)
-            .resizable(false)
-            .default_size([500.0, 160.0])
-            .default_pos(ctx.screen_rect().center() - egui::vec2(250.0, 80.0))
-            .show(ctx, |ui| {
-                ui.label(message);
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(discard_label)
-                        .on_hover_text(self.tr("tip.discard"))
-                        .clicked()
-                    {
-                        confirm = true;
-                    }
-                    if ui
-                        .button(cancel_label)
-                        .on_hover_text(self.tr("tip.cancel"))
-                        .clicked()
-                    {
-                        cancel = true;
-                    }
-                });
-            });
-        self.discard_confirmation_open = is_open && !confirm && !cancel;
-        if confirm {
-            match self.pending_action.take() {
-                Some(PendingAction::NewDocument) => self.new_document(),
-                Some(PendingAction::LoadFile(path)) => self.load_csv(path),
-                None => {}
-            }
-        } else if cancel || !is_open {
-            self.pending_action = None;
-        }
     }
 
     fn toggle_text_mode(&mut self) {
@@ -406,13 +719,14 @@ impl CsvSpaceApp {
         let appearance_title = self.tr("settings.appearance");
         let language_title = self.tr("settings.language");
         let theme_title = self.tr("settings.theme");
-        let russian = self.tr("language.ru");
-        let english = self.tr("language.en");
+        let language_labels =
+            ["ru", "en", "fr", "es", "de", "ja"].map(|language| self.tr(language_key(language)));
         let theme_labels = Theme::ALL.map(|theme| self.tr(theme.key()));
         let subtitle = self.tr("settings.subtitle");
         let version = self.tr("settings.version");
         let language_hint = self.tr("settings.language_hint");
         let theme_hint = self.tr("settings.theme_hint");
+        let mut settings_changed = false;
         egui::Window::new(title)
             .open(&mut self.settings_open)
             .movable(true)
@@ -432,11 +746,18 @@ impl CsvSpaceApp {
                     ui.label(egui::RichText::new(language_title).strong());
                     ui.label(egui::RichText::new(language_hint).weak());
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.language, "ru".into(), russian)
-                            .on_hover_text(russian);
-                        ui.selectable_value(&mut self.language, "en".into(), english)
-                            .on_hover_text(english);
+                    ui.horizontal_wrapped(|ui| {
+                        for (index, language) in
+                            ["ru", "en", "fr", "es", "de", "ja"].into_iter().enumerate()
+                        {
+                            let response = ui.selectable_value(
+                                &mut self.language,
+                                language.to_owned(),
+                                language_labels[index],
+                            );
+                            settings_changed |= response.changed();
+                            response.on_hover_text(language_labels[index]);
+                        }
                     });
                 });
 
@@ -469,12 +790,18 @@ impl CsvSpaceApp {
                             ui.visuals().text_color(),
                         );
                         if response.clicked() {
-                            self.theme = theme;
+                            if self.theme != theme {
+                                self.theme = theme;
+                                settings_changed = true;
+                            }
                         }
                         response.on_hover_text(theme_labels[index]);
                     }
                 });
             });
+        if settings_changed {
+            self.persist_settings();
+        }
     }
 
     fn show_file_info(&mut self, ctx: &egui::Context) {
@@ -723,6 +1050,7 @@ impl eframe::App for CsvSpaceApp {
             self.window_title = Some(title);
         }
 
+        let mut recent_to_open = None;
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -754,6 +1082,28 @@ impl eframe::App for CsvSpaceApp {
                         self.request_load_file(path);
                     }
                 }
+
+                let recent = ui.menu_button(self.tr("action.recent"), |ui| {
+                    if self.recent_files.is_empty() {
+                        ui.weak(self.tr("recent.empty"));
+                    } else {
+                        for path in &self.recent_files {
+                            let name = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            if ui
+                                .button(name)
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                recent_to_open = Some(path.clone());
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                });
+                recent.response.on_hover_text(self.tr("tip.recent"));
 
                 let save_tooltip = format!("{} ({}+S)", self.tr("tip.save"), shortcut_modifier());
                 let save = toolbar_button(ui, has_document, ToolbarIcon::Save)
@@ -841,6 +1191,56 @@ impl eframe::App for CsvSpaceApp {
             });
             ui.add_space(8.0);
         });
+        if let Some(path) = recent_to_open {
+            self.request_load_file(path);
+        }
+
+        let mut selected_tab = None;
+        let mut tab_to_close = None;
+        if self.tabs.len() > 1 || self.has_document() {
+            egui::TopBottomPanel::top("tabs_bar").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let tab_width = ui.available_width() / self.tabs.len() as f32;
+                    for (index, tab) in self.tabs.iter().enumerate() {
+                        let tab_filename = if index == self.active_tab {
+                            filename.clone()
+                        } else {
+                            tab.current_file
+                                .as_deref()
+                                .and_then(Path::file_name)
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| self.tr("document.untitled").to_owned())
+                        };
+                        let tab_dirty = if index == self.active_tab {
+                            self.dirty
+                        } else {
+                            tab.dirty
+                        };
+                        let label = if tab_dirty {
+                            format!("{tab_filename}*")
+                        } else {
+                            tab_filename
+                        };
+                        let (rect, _) = ui
+                            .allocate_exact_size(egui::vec2(tab_width, 38.0), egui::Sense::hover());
+                        let (clicked, close_clicked) =
+                            self.paint_tab(ui, rect, &label, tab_dirty, index);
+                        if clicked {
+                            selected_tab = Some(index);
+                        }
+                        if close_clicked {
+                            tab_to_close = Some(index);
+                        }
+                    }
+                });
+            });
+        }
+        if let Some(index) = tab_to_close {
+            self.request_close_tab(index);
+        } else if let Some(index) = selected_tab {
+            self.activate_tab(index);
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.text_mode {
@@ -893,13 +1293,188 @@ impl eframe::App for CsvSpaceApp {
         if self.info_open {
             self.show_file_info(ctx);
         }
-        if self.discard_confirmation_open {
-            self.show_discard_confirmation(ctx);
+        if self.close_confirmation_open {
+            self.show_close_confirmation(ctx);
+        }
+        if self.language == "ja" && !self.japanese_font_attempted {
+            self.japanese_font_attempted = true;
+            if !install_japanese_font(ctx) {
+                self.status_msg = self.tr("status.japanese_font_missing").to_owned();
+            }
         }
     }
 }
 
 impl CsvSpaceApp {
+    fn paint_tab(
+        &self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        label: &str,
+        dirty: bool,
+        index: usize,
+    ) -> (bool, bool) {
+        let visuals = ui.visuals();
+        let selected = index == self.active_tab;
+        let close_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 16.0, rect.center().y),
+            egui::vec2(22.0, 22.0),
+        );
+        let label_rect =
+            egui::Rect::from_min_max(rect.min, egui::pos2(close_rect.left() - 2.0, rect.max.y));
+        let tab_response = ui.interact(
+            label_rect,
+            egui::Id::new(("document-tab", index)),
+            egui::Sense::click(),
+        );
+        let close_response = ui.interact(
+            close_rect,
+            egui::Id::new(("close-document-tab", index)),
+            egui::Sense::click(),
+        );
+        let fill = if selected {
+            visuals.widgets.inactive.bg_fill
+        } else if tab_response.hovered() {
+            visuals.widgets.hovered.bg_fill
+        } else {
+            visuals.panel_fill
+        };
+        let stroke = if selected {
+            egui::Stroke::new(1.0_f32, self.theme.accent())
+        } else {
+            visuals.widgets.noninteractive.bg_stroke
+        };
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(8), fill);
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(8),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().with_clip_rect(label_rect.shrink(8.0)).text(
+            label_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(14.0),
+            if dirty {
+                self.theme.accent()
+            } else {
+                visuals.text_color()
+            },
+        );
+        if close_response.hovered() {
+            ui.painter()
+                .circle_filled(close_rect.center(), 10.0, visuals.widgets.hovered.bg_fill);
+        }
+        let close_color = if close_response.hovered() {
+            self.theme.accent()
+        } else {
+            visuals.text_color()
+        };
+        let close_stroke = egui::Stroke::new(1.4_f32, close_color);
+        for direction in [-1.0, 1.0] {
+            let (from, to) = if direction < 0.0 {
+                (egui::vec2(-3.0, -3.0), egui::vec2(3.0, 3.0))
+            } else {
+                (egui::vec2(-3.0, 3.0), egui::vec2(3.0, -3.0))
+            };
+            ui.painter().line_segment(
+                [close_rect.center() + from, close_rect.center() + to],
+                close_stroke,
+            );
+        }
+        (tab_response.clicked(), close_response.clicked())
+    }
+
+    fn show_close_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.pending_close_tab else {
+            self.close_confirmation_open = false;
+            return;
+        };
+        if index >= self.tabs.len() {
+            self.pending_close_tab = None;
+            self.close_confirmation_open = false;
+            return;
+        }
+
+        let filename = if index == self.active_tab {
+            self.current_file
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.tr("document.untitled").to_owned())
+        } else {
+            self.tabs[index]
+                .current_file
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.tr("document.untitled").to_owned())
+        };
+        let title = self.tr("tab.close_title");
+        let prompt = self.tr("tab.close_prompt");
+        let save_label = self.tr("tab.save_close");
+        let discard_label = self.tr("tab.discard_close");
+        let cancel_label = self.tr("tab.cancel_close");
+        let mut decision = None;
+        let modal = egui::Modal::new(egui::Id::new("close_tab_confirmation")).show(ctx, |ui| {
+            ui.set_min_width(440.0);
+            ui.heading(title);
+            ui.add_space(8.0);
+            ui.label(format!("{prompt}\n{filename}"));
+            ui.add_space(16.0);
+            ui.horizontal_wrapped(|ui| {
+                let save_button =
+                    egui::Button::new(egui::RichText::new(save_label).color(egui::Color32::WHITE))
+                        .fill(self.theme.accent())
+                        .stroke(egui::Stroke::new(1.0_f32, self.theme.accent()));
+                if ui.add_sized([176.0, 36.0], save_button).clicked() {
+                    decision = Some(CloseDecision::Save);
+                }
+
+                let pale_fill = self.theme.accent_surface();
+                let pale_button = |label| {
+                    egui::Button::new(label)
+                        .fill(pale_fill)
+                        .stroke(egui::Stroke::new(1.0_f32, pale_fill))
+                };
+                if ui
+                    .add_sized([142.0, 36.0], pale_button(discard_label))
+                    .clicked()
+                {
+                    decision = Some(CloseDecision::Discard);
+                }
+                if ui
+                    .add_sized([106.0, 36.0], pale_button(cancel_label))
+                    .clicked()
+                {
+                    decision = Some(CloseDecision::Cancel);
+                }
+            });
+        });
+
+        if modal.should_close() {
+            decision = Some(CloseDecision::Cancel);
+        }
+        match decision {
+            Some(CloseDecision::Save) if self.save_and_close_tab(index) => {
+                self.pending_close_tab = None;
+                self.close_confirmation_open = false;
+            }
+            Some(CloseDecision::Discard) => {
+                self.close_tab(index);
+                self.pending_close_tab = None;
+                self.close_confirmation_open = false;
+            }
+            Some(CloseDecision::Cancel) => {
+                self.pending_close_tab = None;
+                self.close_confirmation_open = false;
+            }
+            Some(CloseDecision::Save) | None => {}
+        }
+    }
+
     fn show_table(&mut self, ui: &mut egui::Ui) {
         let query = self.search_query.to_lowercase();
         let visible_rows: Vec<usize> = (0..self.data.row_count)
@@ -1218,12 +1793,11 @@ fn draw_toolbar_icon(
         }
         ToolbarIcon::Settings => {
             painter.circle_stroke(center, 4.0, stroke);
-            painter.circle_stroke(center, 1.5, stroke);
-            for (dx, dy) in [(-6.0, 0.0), (6.0, 0.0), (0.0, -6.0), (0.0, 6.0)] {
-                let direction = egui::vec2(dx, dy);
-                let start = center + direction * 0.72;
-                let end = center + direction;
-                line(start, end);
+            painter.circle_stroke(center, 1.6, stroke);
+            for index in 0..8 {
+                let angle = index as f32 * std::f32::consts::TAU / 8.0;
+                let direction = egui::vec2(angle.cos(), angle.sin());
+                line(center + direction * 4.8, center + direction * 7.0);
             }
         }
     }
@@ -1430,15 +2004,68 @@ fn translations() -> &'static HashMap<(&'static str, &'static str), &'static str
         let mut map = HashMap::new();
         let contents = include_str!("../locales.csv");
         for line in contents.lines().skip(1) {
-            let mut fields = line.splitn(3, ',');
+            let mut fields = line.splitn(7, ',');
             let key = fields.next().expect("locale key must exist");
             let ru = fields.next().expect("Russian translation must exist");
             let en = fields.next().expect("English translation must exist");
+            let fr = fields.next().expect("French translation must exist");
+            let es = fields.next().expect("Spanish translation must exist");
+            let de = fields.next().expect("German translation must exist");
+            let ja = fields.next().expect("Japanese translation must exist");
             map.insert((key, "ru"), ru);
             map.insert((key, "en"), en);
+            map.insert((key, "fr"), fr);
+            map.insert((key, "es"), es);
+            map.insert((key, "de"), de);
+            map.insert((key, "ja"), ja);
         }
         map
     })
+}
+
+fn language_key(language: &str) -> &'static str {
+    match language {
+        "ru" => "language.ru",
+        "en" => "language.en",
+        "fr" => "language.fr",
+        "es" => "language.es",
+        "de" => "language.de",
+        "ja" => "language.ja",
+        _ => "language.en",
+    }
+}
+
+fn install_japanese_font(ctx: &egui::Context) -> bool {
+    let candidates = [
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJKjp-Regular.otf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJKjp-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSansJP-Regular.otf",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        "C:\\Windows\\Fonts\\YuGothR.ttc",
+        "C:\\Windows\\Fonts\\meiryo.ttc",
+    ];
+    let Some(font_bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) else {
+        return false;
+    };
+
+    let mut definitions = egui::FontDefinitions::default();
+    definitions.font_data.insert(
+        "japanese-cjk".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_owned(font_bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        definitions
+            .families
+            .entry(family)
+            .or_default()
+            .push("japanese-cjk".to_owned());
+    }
+    ctx.set_fonts(definitions);
+    true
 }
 
 impl CsvSpaceApp {
@@ -1541,5 +2168,141 @@ mod tests {
         app.add_column();
         assert_eq!(app.data.headers[3], "");
         assert_eq!(app.data.columns[3][0], "");
+    }
+
+    #[test]
+    fn switching_tabs_preserves_each_documents_data_and_unsaved_state() {
+        let mut app = CsvSpaceApp::default();
+        app.new_document();
+        app.data.headers[0] = "first".to_owned();
+        app.mark_dirty();
+        app.create_tab();
+        app.data.headers[0] = "second".to_owned();
+        app.activate_tab(0);
+
+        assert_eq!(app.data.headers[0], "first");
+        assert!(app.dirty);
+        app.activate_tab(1);
+        assert_eq!(app.data.headers[0], "second");
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn every_locale_has_translations_including_japanese() {
+        let translations = translations();
+        for language in ["ru", "en", "fr", "es", "de", "ja"] {
+            assert!(translations.contains_key(&("settings.title", language)));
+            assert!(translations.contains_key(&("language.ja", language)));
+            assert!(translations.contains_key(&("tab.save_close", language)));
+            assert!(translations.contains_key(&("action.recent", language)));
+        }
+        assert_eq!(translations.get(&("settings.title", "ja")), Some(&"設定"));
+        assert_eq!(
+            translations.get(&("settings.version", "ru")),
+            Some(&"Версия Alpha 0.5")
+        );
+        assert_eq!(
+            translations.get(&("settings.version", "ja")),
+            Some(&"バージョン Alpha 0.5")
+        );
+    }
+
+    #[test]
+    fn settings_ini_round_trips_preferences_and_recent_paths() {
+        let mut recent_files = Vec::new();
+        for index in 0..12 {
+            update_recent_files(
+                &mut recent_files,
+                PathBuf::from(format!("/tmp/document-{index}.csv")),
+            );
+        }
+        let special_path = PathBuf::from("/tmp/日本%25\nfile=1.csv");
+        update_recent_files(&mut recent_files, special_path.clone());
+        update_recent_files(&mut recent_files, PathBuf::from("/tmp/document-11.csv"));
+        assert_eq!(recent_files.len(), 10);
+        assert_eq!(recent_files[0], PathBuf::from("/tmp/document-11.csv"));
+        assert_eq!(recent_files[1], special_path);
+
+        let settings = SavedSettings {
+            language: "ja".to_owned(),
+            theme: Theme::Pink,
+            recent_files,
+        };
+        assert_eq!(
+            parse_settings(&serialize_settings(&settings)).expect("settings should parse"),
+            settings
+        );
+
+        let unique_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("test time should be after epoch")
+            .as_nanos();
+        let test_dir = std::env::temp_dir().join(format!(
+            "csv-space-settings-{}-{unique_id}",
+            std::process::id()
+        ));
+        let settings_path = test_dir.join("settings.ini");
+        write_settings_to_path(&settings_path, &settings).expect("settings should be written");
+        let saved_text =
+            std::fs::read_to_string(&settings_path).expect("settings should be readable");
+        assert_eq!(
+            parse_settings(&saved_text).expect("written settings should parse"),
+            settings
+        );
+        std::fs::remove_file(&settings_path).expect("test settings should be removed");
+        std::fs::remove_dir(&test_dir).expect("test settings directory should be removed");
+    }
+
+    #[test]
+    fn closing_a_dirty_tab_requests_confirmation_without_discarding_it() {
+        let mut app = CsvSpaceApp::default();
+        app.new_document();
+        app.mark_dirty();
+
+        app.request_close_tab(0);
+
+        assert!(app.close_confirmation_open);
+        assert_eq!(app.pending_close_tab, Some(0));
+        assert!(app.dirty);
+        assert_eq!(app.tabs.len(), 1);
+    }
+
+    #[test]
+    fn closing_the_only_clean_tab_returns_to_the_empty_workspace() {
+        let mut app = CsvSpaceApp::default();
+        app.new_document();
+
+        app.request_close_tab(0);
+
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.has_document());
+        assert!(!app.close_confirmation_open);
+    }
+
+    #[test]
+    fn app_icon_resource_decodes_as_a_nonempty_image() {
+        let image = image::load_from_memory_with_format(
+            include_bytes!("../Resourse/SCV_space.ico"),
+            image::ImageFormat::Ico,
+        )
+        .expect("application icon should decode");
+        assert!(image.width() > 0);
+        assert!(image.height() > 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn japanese_font_includes_kanji_hiragana_and_katakana() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            assert!(install_japanese_font(ctx));
+        });
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(ctx.fonts(|fonts| {
+            let font_id = egui::FontId::proportional(16.0);
+            ['日', '本', '語', 'あ', 'ア']
+                .into_iter()
+                .all(|character| fonts.has_glyph(&font_id, character))
+        }));
     }
 }
